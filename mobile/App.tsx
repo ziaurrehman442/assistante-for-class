@@ -7,7 +7,7 @@ import { HomeScreen } from "./src/screens/HomeScreen";
 export default function App() {
   return (
     <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="dark-content" backgroundColor="#F7F6FB" />
+      <StatusBar barStyle="dark-content" />
       <HomeScreen />
     </SafeAreaView>
   );

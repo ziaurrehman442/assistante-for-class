@@ -1,3 +1,5 @@
+import { File } from "expo-file-system";
+import { LibraryFiles } from "../components/LibraryFiles";
 import NetInfo, { NetInfoState } from "@react-native-community/netinfo";
 import {
   setAudioModeAsync,
@@ -7,8 +9,10 @@ import {
 import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  AppState,
   Alert,
   FlatList,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -20,25 +24,43 @@ import {
 import { RecordingControls } from "../components/RecordingControls";
 import {
   createSubjectFolder,
+  deleteRecording,
+  deleteSubjectFolder,
   loadRecordings,
   loadSubjectFolders,
-  saveRecordings,
+  changeRecordings,
+  onRecordingsChanged,
 } from "../services/recordingStore";
-import {
-  forgetSpeakerProfile,
-  renameSpeakerAndRegenerate,
-} from "../services/speakerService";
+import { ModelSettings } from "../components/ModelSettings";
+import { ShareLecture } from "../components/ShareLecture";
+import { pauseNoteVoice } from "../services/noteNarration";
+import { LessonVoice } from "../components/LessonVoice";
 import { syncPendingRecordings } from "../services/syncService";
 import { ClassRecording, RecordingSpeaker, SubjectFolder } from "../types";
 
-type TabName = "Transcript" | "Detailed Notes" | "Easy Notes" | "Revision Quiz";
+type TabName = "Transcript" | "Detailed Notes" | "Short Notes" | "Questions & Answers" | "Revision Quiz";
 
 const tabs: TabName[] = [
   "Transcript",
   "Detailed Notes",
-  "Easy Notes",
+  "Short Notes",
+  "Questions & Answers",
   "Revision Quiz",
 ];
+
+type DeleteTarget = { kind: "lecture" | "folder"; id: string; label: string };
+
+function visibleTranscript(recording: ClassRecording) {
+  if (recording.importedNotes?.text !== undefined && recording.transcript === recording.importedNotes.text) {
+    return undefined;
+  }
+  return recording.transcript;
+}
+
+function generateDeleteCode() {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return Array.from({length:6},() => alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
+}
 
 function formatDuration(seconds: number): string {
   return `${Math.floor(seconds / 60)} min ${seconds % 60} sec`;
@@ -49,6 +71,10 @@ export function HomeScreen() {
   const [subjectFolders, setSubjectFolders] = useState<SubjectFolder[]>([]);
   const [selectedSubjectId, setSelectedSubjectId] = useState<string | null>(null);
   const [newSubjectName, setNewSubjectName] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
+  const [deleteCode, setDeleteCode] = useState("");
+  const [deleteInput, setDeleteInput] = useState("");
+  const [isDeleting, setIsDeleting] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedTab, setSelectedTab] = useState<TabName>("Detailed Notes");
@@ -105,12 +131,68 @@ export function HomeScreen() {
     }
   }
 
+  function requestDelete(target: DeleteTarget) {
+    setDeleteTarget(target);
+    setDeleteCode(generateDeleteCode());
+    setDeleteInput("");
+  }
+
+  async function confirmDelete() {
+    const target = deleteTarget;
+    if (!target || isDeleting || deleteInput.trim().toUpperCase() !== deleteCode) return;
+    setIsDeleting(true);
+    try {
+      const removesLoadedAudio = target.kind === "lecture"
+        ? loadedPlayerId === target.id
+        : recordings.some(recording => recording.subjectId === target.id && recording.id === loadedPlayerId);
+      if (target.kind === "lecture") {
+        await deleteRecording(target.id);
+        if (selectedId === target.id) {
+          setSelectedId(null);
+          setSpeakerDrafts({});
+        }
+      } else {
+        await deleteSubjectFolder(target.id);
+        if (selectedSubjectId === target.id) {
+          setSelectedSubjectId(null);
+          setSelectedId(null);
+          setSpeakerDrafts({});
+        }
+      }
+      if (removesLoadedAudio) {
+        player.pause();
+        setPlayingId(null);
+        setLoadedPlayerId(null);
+      }
+      await refreshRecordings();
+      setDeleteTarget(null);
+      setDeleteCode("");
+      setDeleteInput("");
+    } catch (error) {
+      await refreshRecordings();
+      Alert.alert("Could not delete",error instanceof Error ? error.message : "The selected item could not be deleted.");
+      setDeleteTarget(null);
+      setDeleteCode("");
+      setDeleteInput("");
+    } finally {
+      setIsDeleting(false);
+    }
+  }
+
+  function cancelDelete() {
+    if (isDeleting) return;
+    setDeleteTarget(null);
+    setDeleteCode("");
+    setDeleteInput("");
+  }
+
   function selectSubject(folder: SubjectFolder) {
     if (isRecording) {
       return;
     }
     setSelectedSubjectId(folder.id);
     setSelectedId(null);
+    setSpeakerDrafts({});
   }
 
   useEffect(() => {
@@ -119,7 +201,7 @@ export function HomeScreen() {
       const connected = state.isConnected === true;
       setIsOnline(connected);
       if (connected) {
-        void syncPendingRecordings()
+        void syncPendingRecordings(false)
           .then(refreshRecordings)
           .catch((error: unknown) => {
             const message =
@@ -128,7 +210,12 @@ export function HomeScreen() {
           });
       }
     });
-    return unsubscribe;
+    const unwatch = onRecordingsChanged(() => { void refreshRecordings(); });
+    const resume = () => { void syncPendingRecordings(false).catch(e => setLoadError(String(e))); };
+    const foreground = AppState.addEventListener("change", state => { if (state === "active") resume(); });
+    const interval = setInterval(() => { if (AppState.currentState === "active") resume(); }, 30000);
+    resume();
+    return () => { unsubscribe(); unwatch(); foreground.remove(); clearInterval(interval); };
   }, [refreshRecordings]);
 
   useEffect(() => {
@@ -139,14 +226,10 @@ export function HomeScreen() {
 
   async function saveRecording(recording: ClassRecording) {
     try {
-      const updated = [recording, ...recordings];
-      await saveRecordings(updated);
+      const updated = await changeRecordings(rows => [recording, ...rows]);
       setRecordings(updated);
       setSelectedId(recording.id);
-      if (isOnline) {
-        await syncPendingRecordings();
-        await refreshRecordings();
-      }
+      void syncPendingRecordings(false).catch(e => setLoadError(String(e)));
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Could not save this recording.";
@@ -156,13 +239,13 @@ export function HomeScreen() {
 
   async function reprocessRecording(recording: ClassRecording) {
     try {
-      const latest = await loadRecordings();
-      const updated = latest.map((item) =>
+      const updated = await changeRecordings(latest => latest.map((item) =>
         item.id === recording.id
           ? {
               ...item,
               status: "PENDING_SYNC" as const,
-              processingJobId: undefined,
+              processingJobId: undefined, nextAudioSecond: undefined, transcriptionDone: false,
+              runningFile: undefined, noteSections: undefined, syncProgress: 0, syncMessage: undefined, retryAfter: undefined, syncFailures: undefined,
               lastError: undefined,
               // Clear the old results so stale notes are never mistaken for
               // the outcome of the re-run.
@@ -173,18 +256,28 @@ export function HomeScreen() {
               attempt: (item.attempt ?? 1) + 1,
             }
           : item,
-      );
-      await saveRecordings(updated);
+      ));
       setRecordings(updated);
       setSpeakerDrafts({});
-      if (isOnline) {
-        await syncPendingRecordings();
-        await refreshRecordings();
-      }
+      void syncPendingRecordings(false).catch(e => setLoadError(String(e)));
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Could not re-process this recording.";
       Alert.alert("Could not re-process", message);
+    }
+  }
+
+  async function updateSavedNotes(id: string) {
+    try {
+      await changeRecordings(rows => rows.map(row =>
+        row.id === id && row.status === "SYNCED" && row.transcript ? {
+          ...row, status:"PENDING_SYNC", transcriptionDone:true, noteSections:undefined,
+          syncProgress:75, retryAfter:undefined, syncFailures:undefined, lastError:undefined,
+          syncMessage:"Updating study materials",
+        } : row));
+      await syncPendingRecordings(false);
+    } catch (error) {
+      Alert.alert("Could not update notes", String(error));
     }
   }
 
@@ -195,6 +288,7 @@ export function HomeScreen() {
         setPlayingId(null);
         return;
       }
+      await pauseNoteVoice();
       if (loadedPlayerId === recording.id) {
         if (playerStatus.didJustFinish) {
           await player.seekTo(0);
@@ -235,33 +329,15 @@ export function HomeScreen() {
 
     setRenamingSpeakerId(speaker.id);
     try {
-      const result = await renameSpeakerAndRegenerate(
-        speaker.id,
-        displayName,
-        recording.dialogue,
-      );
-      const updatedRecording: ClassRecording = {
-        ...recording,
-        transcript: result.transcript,
-        dialogue: result.dialogue,
-        speakers: recording.speakers?.map((item) =>
-          item.id === speaker.id
-            ? { ...item, display_name: displayName, is_named: true }
-            : item,
-        ),
-        materials: result.materials,
-        lastError: undefined,
-      };
-      const updatedRecordings = recordings.map((item) =>
-        item.id === recording.id ? updatedRecording : item,
-      );
-      await saveRecordings(updatedRecordings);
-      setRecordings(updatedRecordings);
-      setSpeakerDrafts((drafts) => ({ ...drafts, [speaker.id]: displayName }));
-      Alert.alert(
-        "Speaker saved",
-        `${displayName} is saved for future recordings from this backend.`,
-      );
+      await changeRecordings(rows => rows.map(item => {
+        if (item.id !== recording.id || !item.dialogue) return item;
+        const dialogue = item.dialogue.map(t => t.speaker_id === speaker.id ? { ...t, speaker_name: displayName } : t);
+        return { ...item, dialogue, transcript: dialogue.map(t => t.speaker_name + ": " + t.text).join("\n"),
+          speakers: item.speakers?.map(s => s.id === speaker.id ? {...s, display_name:displayName, is_named:true} : s),
+          materials: undefined, transcriptionDone:true, syncProgress:75, retryAfter:undefined, syncFailures:undefined,
+          status:"PENDING_SYNC", syncMessage:"Regenerating notes" };
+      }));
+      void syncPendingRecordings(false).catch(e => setLoadError(String(e)));
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Could not rename this speaker.";
@@ -271,54 +347,14 @@ export function HomeScreen() {
     }
   }
 
-  function confirmForgetSpeaker(recording: ClassRecording, speaker: RecordingSpeaker) {
-    Alert.alert(
-      "Forget this voice?",
-      "The backend will delete this local voice profile. Existing transcripts will keep their current speaker names.",
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Forget voice",
-          style: "destructive",
-          onPress: () => {
-            void forgetSpeakerProfile(speaker.id)
-              .then(async () => {
-                const updatedRecordings = recordings.map((item) =>
-                  item.id === recording.id
-                    ? {
-                        ...item,
-                        speakers: item.speakers?.filter(
-                          (profile) => profile.id !== speaker.id,
-                        ),
-                      }
-                    : item,
-                );
-                await saveRecordings(updatedRecordings);
-                setRecordings(updatedRecordings);
-                setSpeakerDrafts((drafts) => {
-                  const remaining = { ...drafts };
-                  delete remaining[speaker.id];
-                  return remaining;
-                });
-              })
-              .catch((error: unknown) => {
-                const message =
-                  error instanceof Error ? error.message : "Could not delete this voice profile.";
-                Alert.alert("Could not forget voice", message);
-              });
-          },
-        },
-      ],
-    );
-  }
-
   function renderResults(recording: ClassRecording) {
-    if (selectedTab === "Transcript") {
+    const transcript = visibleTranscript(recording);
+    if (selectedTab === "Transcript" || !recording.materials) {
       return (
         <View style={styles.resultsContent}>
-          <Text style={styles.transcriptHelp}>
-            Rename each voice once. Its voice profile is shared across subject folders and used to label that speaker in future classes.
-          </Text>
+          {!!recording.speakers?.length && <Text style={styles.transcriptHelp}>
+            Name a speaker in this lecture to update the dialogue and regenerate its notes.
+          </Text>}
           {(recording.speakers ?? []).map((speaker) => (
             <View key={speaker.id} style={styles.speakerEditor}>
               <TextInput
@@ -335,9 +371,9 @@ export function HomeScreen() {
               <Pressable
                 style={[
                   styles.renameButton,
-                  (!isOnline || renamingSpeakerId !== null) && styles.renameButtonDisabled,
+                  (recording.status !== "SYNCED" || renamingSpeakerId !== null) && styles.renameButtonDisabled,
                 ]}
-                disabled={!isOnline || renamingSpeakerId !== null}
+                disabled={recording.status !== "SYNCED" || renamingSpeakerId !== null}
                 onPress={() => void renameSpeaker(recording, speaker)}
               >
                 <Text style={styles.renameButtonText}>
@@ -346,18 +382,6 @@ export function HomeScreen() {
                     : "Save & regenerate"}
                 </Text>
               </Pressable>
-              {speaker.is_named ? (
-                <Pressable
-                  style={[
-                    styles.forgetButton,
-                    (!isOnline || renamingSpeakerId !== null) && styles.renameButtonDisabled,
-                  ]}
-                  disabled={!isOnline || renamingSpeakerId !== null}
-                  onPress={() => confirmForgetSpeaker(recording, speaker)}
-                >
-                  <Text style={styles.forgetButtonText}>Forget voice profile</Text>
-                </Pressable>
-              ) : null}
             </View>
           ))}
           {(recording.dialogue ?? []).map((turn, index) => (
@@ -376,8 +400,8 @@ export function HomeScreen() {
               ) : null}
             </View>
           ))}
-          {recording.dialogue?.length === 0 && recording.transcript ? (
-            <Text style={styles.transcriptText}>{recording.transcript}</Text>
+          {!recording.dialogue?.length && transcript ? (
+            <Text style={styles.transcriptText}>{transcript}</Text>
           ) : null}
         </View>
       );
@@ -402,10 +426,22 @@ export function HomeScreen() {
           {notes.teacher_explanations.map((item, index) => (
             <Text key={`explanation-${index}`} style={styles.bullet}>•  {item}</Text>
           ))}
-          <Text style={styles.resultHeading}>Questions & answers</Text>
+          {notes.examples?.map((example,index) => <View key={index} style={styles.qaItem}>
+            <Text style={styles.resultHeading}>{example.topic}</Text>
+            <Text style={styles.qaQuestion}>{example.source === "lecture" ? "Lecture example" : "Added example"}</Text>
+            <Text style={styles.bullet}>{example.text}</Text>
+          </View>)}
+        </View>
+      );
+    }
+    if (selectedTab === "Questions & Answers") {
+      const notes = recording.materials.detailed_class_notes;
+      return (
+        <View style={styles.resultsContent}>
+          <Text style={styles.resultHeading}>{notes.qa.length} answered questions</Text>
           {notes.qa.map((item, index) => (
             <View key={`qa-${index}`} style={styles.qaItem}>
-              <Text style={styles.qaQuestion}>{item.question}</Text>
+              <Text style={styles.qaQuestion}>{index + 1}. {item.question}</Text>
               <Text style={styles.bullet}>{item.answer}</Text>
             </View>
           ))}
@@ -413,7 +449,7 @@ export function HomeScreen() {
       );
     }
 
-    if (selectedTab === "Easy Notes") {
+    if (selectedTab === "Short Notes") {
       return (
         <View style={styles.resultsContent}>
           {recording.materials.easy_notes.map((item, index) => (
@@ -450,12 +486,12 @@ export function HomeScreen() {
     const selected = item.id === selectedId;
     const statusLabel =
       item.status === "SYNCED"
-        ? "Notes ready"
+        ? "Notes ready (100%)"
         : item.status === "SYNCING"
           ? item.syncProgress !== undefined
             ? `Processing… ${item.syncProgress}%`
             : "Syncing…"
-          : "Saved offline";
+          : `${item.syncMessage ?? "Saved on device"} (${item.syncProgress ?? 0}%)`;
     return (
       <View style={[styles.recordingCard, selected && styles.selectedCard]}>
         <View style={styles.recordingRow}>
@@ -464,20 +500,29 @@ export function HomeScreen() {
           </View>
           <Pressable
             style={styles.recordingInfo}
-            onPress={() => setSelectedId(selected ? null : item.id)}
+            onPress={() => { setSpeakerDrafts({}); setSelectedId(selected ? null : item.id); }}
           >
             <Text style={styles.recordingTitle} numberOfLines={1}>{item.title}</Text>
             <Text style={styles.recordingMeta}>
-              {formatDuration(item.durationSeconds)} · {new Date(item.createdAt).toLocaleDateString()}
+              {item.uri ? formatDuration(item.durationSeconds) : "Imported notes"} · {new Date(item.createdAt).toLocaleDateString()}
             </Text>
           </Pressable>
-          <Pressable
+          {!!item.uri && <Pressable
             accessibilityRole="button"
             accessibilityLabel={playingId === item.id ? "Pause audio" : "Play audio"}
             style={styles.playButton}
             onPress={() => void togglePlayback(item)}
           >
             <Text style={styles.playButtonText}>{playingId === item.id ? "Ⅱ" : "▶"}</Text>
+          </Pressable>}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Delete lecture"
+            disabled={isRecording || isDeleting}
+            style={[styles.deleteIconButton,(isRecording || isDeleting) && styles.disabledFolderChip]}
+            onPress={() => requestDelete({kind:"lecture",id:item.id,label:item.title})}
+          >
+            <Text style={styles.deleteIconText}>×</Text>
           </Pressable>
         </View>
         <View style={styles.syncRow}>
@@ -502,7 +547,7 @@ export function HomeScreen() {
           {item.status === "SYNCING" && item.syncMessage ? (
             <Text style={styles.progressText}>{item.syncMessage}</Text>
           ) : null}
-          {item.status === "PENDING_SYNC" && isOnline ? (
+          {item.status === "PENDING_SYNC" ? (
             <Pressable
               style={styles.syncNow}
               onPress={() =>
@@ -512,7 +557,7 @@ export function HomeScreen() {
               <Text style={styles.syncNowText}>Sync now</Text>
             </Pressable>
           ) : null}
-          {item.status === "SYNCED" ? (
+          {item.status === "SYNCED" && !!item.uri && !item.importedNotes ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Re-process this recording"
@@ -526,25 +571,41 @@ export function HomeScreen() {
         {item.lastError ? (
           <Text style={styles.errorText}>{item.lastError}</Text>
         ) : null}
-        {selected && item.materials ? (
+        {selected && item.status === "SYNCED" && visibleTranscript(item) && item.materials && !item.materials.detailed_class_notes.examples?.length &&
+          <Pressable style={styles.syncNow} onPress={() => void updateSavedNotes(item.id)}>
+            <Text style={styles.syncNowText}>Update notes with examples and Q&amp;A</Text>
+          </Pressable>}
+        {selected && item.importedNotes && <View style={styles.resultsContent}>
+          <Text style={styles.resultHeading}>{item.importedNotes.name}</Text>
+          <Pressable style={styles.syncNow} onPress={()=> {
+            const doc = item.importedNotes!;
+            void new File(doc.uri).preview({title:doc.name,mimeType:doc.mime})
+              .catch(error=>Alert.alert("Could not open notes",error instanceof Error ? error.message : "Install a viewer for this file type."));
+          }}><Text style={styles.syncNowText}>Open notes</Text></Pressable>
+        </View>}
+        {selected && <ShareLecture recording={item} />}
+        {selected && (item.materials || item.dialogue?.length || visibleTranscript(item)) ? (
           <View style={styles.results}>
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={styles.tabList}
             >
-              {tabs.map((tab) => (
+              {(item.materials ? tabs : ["Transcript" as const]).map((tab) => (
                 <Pressable
                   key={tab}
-                  style={[styles.tab, selectedTab === tab && styles.activeTab]}
+                  style={[styles.tab, (item.materials ? selectedTab === tab : tab === "Transcript") && styles.activeTab]}
                   onPress={() => setSelectedTab(tab)}
                 >
-                  <Text style={[styles.tabText, selectedTab === tab && styles.activeTabText]}>
+                  <Text style={[styles.tabText, (item.materials ? selectedTab === tab : tab === "Transcript") && styles.activeTabText]}>
                     {tab}
                   </Text>
                 </Pressable>
               ))}
             </ScrollView>
+            {item.materials && (selectedTab === "Detailed Notes" || selectedTab === "Short Notes") &&
+              <LessonVoice key={item.id + selectedTab} lecture={item.id} materials={item.materials} tab={selectedTab}
+                disabled={isRecording} beforePlay={() => { player.pause(); setPlayingId(null); }} />}
             {renderResults(item)}
           </View>
         ) : null}
@@ -585,6 +646,12 @@ export function HomeScreen() {
             <Text style={styles.subtitle}>
               Choose a subject folder first. Recordings, dated notes, and quizzes stay organized in that folder.
             </Text>
+            {!isRecording && <LibraryFiles key={selectedSubjectId ?? "no-folder"} subjectId={selectedSubjectId ?? undefined} onChanged={id=>{
+              if(id) { setSelectedId(id); setSelectedTab("Detailed Notes"); }
+              void refreshRecordings();
+              void syncPendingRecordings(false).catch(e=>setLoadError(String(e)));
+            }} />}
+            <ModelSettings onSaved={() => { void syncPendingRecordings(true).catch(e => setLoadError(String(e))); }} />
             <View style={styles.folderSection}>
               <Text style={styles.folderHeading}>Subject folders</Text>
               {subjectFolders.length ? (
@@ -625,6 +692,14 @@ export function HomeScreen() {
                   Create a subject folder before starting your first recording.
                 </Text>
               )}
+              {selectedSubject && <Pressable
+                accessibilityRole="button"
+                disabled={isRecording || isDeleting}
+                style={[styles.deleteFolderButton,(isRecording || isDeleting) && styles.disabledFolderChip]}
+                onPress={() => requestDelete({kind:"folder",id:selectedSubject.id,label:selectedSubject.name})}
+              >
+                <Text style={styles.deleteFolderButtonText}>Delete selected folder</Text>
+              </Pressable>}
               <View style={styles.folderCreateRow}>
                 <TextInput
                   accessibilityLabel="New subject folder name"
@@ -699,9 +774,60 @@ export function HomeScreen() {
                   : "Create a subject folder above to organize your classes, transcripts, notes, and quizzes."}
               </Text>
             </View>
-          ) : null
+          ) : undefined
         }
       />
+      {deleteTarget && <Modal
+        transparent
+        animationType="fade"
+        visible
+        onRequestClose={cancelDelete}
+      >
+        <View style={styles.deleteBackdrop}>
+          <View style={styles.deleteDialog}>
+            <Text style={styles.deleteTitle}>
+              Delete {deleteTarget.kind === "folder" ? "subject folder" : "lecture"}?
+            </Text>
+            <Text style={styles.deleteDescription}>
+              {deleteTarget.kind === "folder"
+                ? `This permanently deletes "${deleteTarget.label}" and every lecture and file inside it.`
+                : `This permanently deletes "${deleteTarget.label}" and its audio and notes files.`}
+            </Text>
+            <Text style={styles.deletePrompt}>Type this code to confirm:</Text>
+            <Text selectable style={styles.deleteCode}>{deleteCode}</Text>
+            <TextInput
+              accessibilityLabel="Type the deletion confirmation code"
+              autoCapitalize="characters"
+              autoCorrect={false}
+              editable={!isDeleting}
+              value={deleteInput}
+              onChangeText={setDeleteInput}
+              placeholder="Confirmation code"
+              placeholderTextColor="#AAA7B8"
+              style={styles.deleteInput}
+            />
+            <View style={styles.deleteActions}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={isDeleting}
+                onPress={cancelDelete}
+                style={styles.cancelDeleteButton}
+              >
+                <Text style={styles.cancelDeleteText}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={isDeleting || deleteInput.trim().toUpperCase() !== deleteCode}
+                onPress={() => void confirmDelete()}
+                style={[styles.confirmDeleteButton,
+                  (isDeleting || deleteInput.trim().toUpperCase() !== deleteCode) && styles.confirmDeleteDisabled]}
+              >
+                <Text style={styles.confirmDeleteText}>{isDeleting ? "Deleting…" : "Delete"}</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>}
     </View>
   );
 }
@@ -754,6 +880,8 @@ const styles = StyleSheet.create({
   folderChipText: { color: "#77758B", fontSize: 12, fontWeight: "700" },
   selectedFolderChipText: { color: "#FFFFFF" },
   folderHint: { color: "#89869A", fontSize: 12, lineHeight: 18, marginTop: 8 },
+  deleteFolderButton: { alignSelf: "flex-start", marginBottom: 10, paddingHorizontal: 2, paddingVertical: 6 },
+  deleteFolderButtonText: { color: "#BC5260", fontSize: 11, fontWeight: "700" },
   folderCreateRow: { flexDirection: "row", gap: 8, marginTop: 4 },
   folderInput: {
     backgroundColor: "#F7F6FB",
@@ -844,6 +972,16 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   playButtonText: { color: "#FFFFFF", fontSize: 14, fontWeight: "700" },
+  deleteIconButton: {
+    width: 34,
+    height: 37,
+    borderRadius: 13,
+    marginLeft: 7,
+    backgroundColor: "#FCEDEF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  deleteIconText: { color: "#BC5260", fontSize: 23, fontWeight: "500", lineHeight: 25 },
   syncRow: { flexDirection: "row", alignItems: "center", marginTop: 13 },
   syncDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: "#E6A63D", marginRight: 7 },
   syncedDot: { backgroundColor: "#36A978" },
@@ -942,6 +1080,29 @@ const styles = StyleSheet.create({
   emptyIconText: { color: "#7664D8", fontSize: 27 },
   emptyTitle: { color: "#393550", fontSize: 14, fontWeight: "800", textAlign: "center" },
   emptyText: { color: "#89869A", fontSize: 12, lineHeight: 18, textAlign: "center", marginTop: 7 },
+  deleteBackdrop: { flex: 1, backgroundColor: "rgba(25,22,39,0.5)", justifyContent: "center", padding: 22 },
+  deleteDialog: { backgroundColor: "#FFFFFF", borderRadius: 18, padding: 20 },
+  deleteTitle: { color: "#302D47", fontSize: 19, fontWeight: "800" },
+  deleteDescription: { color: "#77758B", fontSize: 13, lineHeight: 19, marginTop: 10 },
+  deletePrompt: { color: "#403B5C", fontSize: 12, fontWeight: "700", marginTop: 17 },
+  deleteCode: { color: "#6857C3", fontSize: 21, fontWeight: "900", letterSpacing: 4, marginTop: 7 },
+  deleteInput: {
+    backgroundColor: "#F7F6FB",
+    borderColor: "#E8E5F0",
+    borderRadius: 11,
+    borderWidth: 1,
+    color: "#403B5C",
+    fontSize: 14,
+    marginTop: 12,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+  },
+  deleteActions: { flexDirection: "row", justifyContent: "flex-end", gap: 10, marginTop: 18 },
+  cancelDeleteButton: { paddingHorizontal: 14, paddingVertical: 10 },
+  cancelDeleteText: { color: "#77758B", fontSize: 12, fontWeight: "700" },
+  confirmDeleteButton: { backgroundColor: "#BC5260", borderRadius: 10, paddingHorizontal: 16, paddingVertical: 10 },
+  confirmDeleteDisabled: { opacity: 0.45 },
+  confirmDeleteText: { color: "#FFFFFF", fontSize: 12, fontWeight: "800" },
   loading: { padding: 20 },
   errorBanner: { backgroundColor: "#FBECEE", borderRadius: 12, padding: 12 },
 });

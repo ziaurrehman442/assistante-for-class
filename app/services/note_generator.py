@@ -143,11 +143,11 @@ def _validate_materials(materials):
         "conceptual_questions",
     }:
         return False
-    if not _is_string_list(quiz["conceptual_questions"], expected_length=3):
+    if not _is_string_list(quiz["conceptual_questions"]):
         return False
 
     mcqs = quiz["mcqs"]
-    return isinstance(mcqs, list) and len(mcqs) == 5 and all(
+    return isinstance(mcqs, list) and bool(mcqs or quiz["conceptual_questions"]) and all(
         isinstance(item, dict)
         and set(item) == {"question", "options", "answer"}
         and isinstance(item["question"], str)
@@ -210,14 +210,10 @@ STUDY_MATERIAL_SCHEMA = {
                         },
                         "required": ["question", "options", "answer"],
                     },
-                    "minItems": 5,
-                    "maxItems": 5,
                 },
                 "conceptual_questions": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "minItems": 3,
-                    "maxItems": 3,
                 },
             },
             "required": ["mcqs", "conceptual_questions"],
@@ -239,17 +235,16 @@ def generate_study_materials(
 
     prompt = (
         "Turn the following class transcript into useful study materials. "
-        "The class may code-switch between spoken Urdu and English within a "
-        "sentence. Understand both languages; do not mistake Urdu words for "
-        "noise. Do not translate the transcript. Write study materials in clear "
-        "English, retaining important Urdu terms in Urdu script with a short "
+        "The class may code-switch between English, Urdu and Hindi within a "
+        "sentence. Do not translate the transcript. Write study materials in clear "
+        "English, retaining important Urdu or Hindi terms in Latin letters with a short "
         "English meaning when helpful. Keep all explanations faithful to the "
         "transcript and do not invent facts. "
         # The response keys below are fixed by STUDY_MATERIAL_SCHEMA and by the
         # mobile client's tabs, so depth is requested through the wording of each
         # section rather than by adding new fields.
         "Write detailed class notes that go well beyond a summary: list the main "
-        "topics in order; give every technical term, definition, model, formula, "
+        "topics in order, including previous-class recaps and every member of named lists; give every technical term, definition, model, formula, "
         "rule, and named theorem its own entry in definitions, written precisely "
         "enough to be revised from on its own; expand teacher explanations into "
         "step-by-step reasoning, the sequence of steps or workflow as it was "
@@ -259,8 +254,8 @@ def generate_study_materials(
         "Write easy notes as a concise bullet checklist a student can read in "
         "five minutes before an exam, covering the core ideas as short bullets "
         "and closing with a plain-language glossary of the key terms. "
-        "Write a revision quiz with exactly five multiple-choice questions, each "
-        "with exactly four options and exactly three short conceptual questions. "
+        "Cover every distinct learning point with answered study questions and a revision quiz. "
+        "Include conceptual questions and multiple-choice questions with four options each. "
         "Make every question rigorous and exam-style rather than trivia. The "
         "answer field of each multiple-choice question is the answer key entry: "
         "it must be copied verbatim from that question's own four options and must "

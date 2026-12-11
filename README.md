@@ -1,7 +1,25 @@
-# Local Class Notes API
+# Class Notes
 
-A local Flask backend that transcribes class recordings with Faster-Whisper and
-generates notes and revision questions with Ollama.
+The mobile app records a lecture on the phone and connects directly to the models you select. The Flask API in this repository is optional.
+
+## Run the mobile app
+
+```powershell
+cd mobile
+npm ci
+npx expo start --lan
+```
+
+Open the project on a device running an Expo SDK 58-compatible build. Open **Manage AI models** to configure the default local entry. Choose **Add key or local setup** for each additional credential and select its provider. The list shows the order used for each lecture step. Audio and study materials can use different entries. If a compatible entry fails, the phone tries the next one, including keys from another provider. Saved credentials are kept in device secure storage.
+
+- **Gemini** accepts audio and generates study materials.
+- **OpenAI** accepts audio for speaker-labelled transcription and generates study materials.
+- **Claude** generates materials from the transcript.
+- **Local** connects to an OpenAI-compatible model API on this phone or another reachable device. For another device use its LAN address and port, such as `http://192.168.1.20:8080/v1`. Chat uses `/chat/completions`. Audio requires `/audio/transcriptions` accepting multipart M4A and verbose JSON. Pair a chat-only runtime with Gemini audio. Local speaker identification requires speaker labels in the transcription segments.
+
+Create a subject, record a lecture, and open its card for progress, dialogue, detailed notes with worked examples, short notes covering every topic, a dedicated answered question bank and a separate 10- or 20-question quiz. Open a lecture and choose **Share audio** for its original recording or **Share notes PDF** for the complete study document and dialogue. Earlier lectures with saved transcripts can use **Update notes with examples and Q&A**. Rename speakers per lecture. The voice player at the top of **Detailed Notes** and **Short Notes** reads that tab aloud. Pause and resume, skip a passage in either direction, or tap the progress bar to seek. The phone saves each tab?s listening position separately.
+
+The app saves completed three-minute Gemini transcript sections, the uploaded file reference while valid, and the transcript before requesting notes. Local transcription is saved once its response arrives. Returning to the app or reconnecting resumes pending work. A lost provider response can require repeating the unfinished request and may incur another provider charge. Progress reaches 100% when validated materials are saved.
 
 ## Project layout
 
@@ -16,7 +34,7 @@ tests/          API tests using Python's standard unittest framework
 uploads/        Temporary audio uploads (removed after each request)
 ```
 
-## Requirements
+## Optional standalone Flask API
 
 - Python 3.10+
 - FFmpeg available on `PATH` for audio formats supported by Faster-Whisper.
@@ -33,8 +51,8 @@ while signed in to Hugging Face, create a read token, and place it in a local
 `.env` file (never commit this file):
 
 ```powershell
-Copy-Item .env.example .env
-# Edit .env and replace the HF_TOKEN value with your Hugging Face read token.
+# In a .env file at the repository root, add the following line:
+HF_TOKEN=your-hugging-face-read-token
 ```
 
 Install dependencies and start the server:
@@ -50,9 +68,10 @@ The first transcription request downloads the Faster-Whisper `small` model and
 the Pyannote diarization model. Both run locally on CPU; the Hugging Face token
 is used to access/download the gated Pyannote model and is not sent with audio.
 Transcription automatically detects the language and is prompted to preserve
-English-Urdu code-switching, using Urdu script for Urdu words and Latin script
-for English words. Generated notes are in clear English while retaining
-important Urdu terms with short meanings when useful.
+switches between English, Urdu and Hindi. Transcripts use English and
+conversational Roman Urdu or Roman Hindi, for example “ma a raha hu”.
+Generated notes use clear English and retain important Urdu or Hindi terms
+in Latin letters with short meanings when useful.
 Uploads are cleaned with FFmpeg before transcription: the band speech occupies
 is trimmed, loudness is normalised to EBU R128, and the result is resampled to
 16 kHz mono. Configure this with the `AUDIO_CLEANING_*` values, including
@@ -76,9 +95,7 @@ Ollama with `OLLAMA_URL`, `OLLAMA_MODEL`, and `OLLAMA_TIMEOUT_SECONDS`.
   `Location` header instead of keeping the upload request open during inference.
 - `GET /api/process-audio/jobs/<job_id>` returns `202` while processing and
   `200` with the completed result. Failed jobs return a JSON `status: "failed"`
-  and an error message. The mobile app polls this endpoint and stores the job
-  ID locally, so reconnects or app restarts resume polling rather than uploading
-  the same recording again.
+  and an error message. API clients can poll this endpoint using the returned job ID.
 
 On job completion, the job status endpoint returns a speaker-labeled `transcript`,
 timestamped `dialogue` turns, and a `speakers` list, as well as
@@ -88,21 +105,7 @@ questions). When transcription finds no speech, the job still completes
 successfully and displays “No speech was detected in this recording” in the
 transcript and notes; no quiz questions are generated for silent audio. Uploads
 are deleted after processing, including when processing fails. Job state and results are held in memory for up to two hours; restarting
-the backend clears that state, and the mobile app will re-upload if its saved
-job is no longer found.
-
-Pyannote initially labels distinct voices as `Speaker 1`, `Speaker 2`, etc. In
-the app's Transcript tab, rename them (for example `Teacher` or `Student 1`),
-then press **Save & regenerate**.
-The backend regenerates the transcript-based study materials using the updated
-labels and saves a local voice embedding so it can recognize that voice in
-future recordings. Voice profiles are stored locally in
-`data/speaker_profiles.json` and are ignored by Git. Use **Forget voice
-profile** in the app to remove an identity profile; previously saved transcripts
-are not changed. Get consent before recording or saving voice identities.
-Speaker identity is an audio-based estimate, not guaranteed recognition. Review
-the transcript and speaker assignments, especially when several people speak
-over one another. The transcript marks detected overlapping voices.
+the backend clears that state. Its speaker profiles live in `data/speaker_profiles.json`.
 
 CORS is enabled for HTTP and HTTPS origins on `localhost` and `127.0.0.1` with
 any port. The audio endpoint also rejects requests carrying a non-local
@@ -111,47 +114,6 @@ any port. The audio endpoint also rejects requests carrying a non-local
 `PROCESS_AUDIO_RATE_WINDOW_SECONDS`); credentials are not enabled. The in-memory
 rate limiter applies to this server process only. This server is intended for
 local development and should not be exposed directly to untrusted networks.
-
-## Mobile app (Expo React Native)
-
-The Expo SDK 57 app in `mobile/` records `.m4a` audio to device document storage
-and keeps its queue and study results on-device. It can record and play audio
-offline. Pending audio is submitted to the API when a network connection is
-available; a reachable server is required to create notes and quiz results.
-Create or select a subject folder before recording. Each class is saved under
-that subject with its recording date, transcript, notes, and quiz, and existing
-recordings without a subject are moved into a local `General` folder on upgrade.
-Speaker voice profiles and saved names are shared across subjects on this
-backend: label a speaker once in the Transcript tab, and later recordings can
-reuse that voice identity and display name in the dialogue.
-
-1. Start the backend and Ollama using the setup above. For an Android emulator,
-   uses `http://10.0.2.2:5000` for the Android emulator. For a physical phone,
-   `mobile/src/config.ts` must use the computer's LAN address. It is currently
-   set to `http://192.168.100.15:5000`; update it if the computer's LAN address
-   changes. Keep both devices on the same trusted Wi-Fi and
-   allow port 5000 through the computer's firewall for that private network.
-   For iOS Simulator, use `http://localhost:5000`. Expo's `--tunnel` option
-   tunnels the JavaScript bundle only; the phone still needs LAN access to the
-   backend URL.
-2. Install Node.js 20 LTS and the current Expo Go app (SDK 57 compatible), then
-   install and start the app:
-
-   ```powershell
-   cd mobile
-   npm install
-   npx expo start --lan -c
-   ```
-
-3. Scan the QR code with Expo Go on a physical device or open the Android/iOS
-   emulator from the Expo CLI. Microphone access is requested on the first
-   recording. The recorder saves audio in device storage before attempting any
-   network sync.
-
-HTTP is enabled for local testing in the Expo native app configuration. The
-backend binds to all interfaces by default to support a phone on the LAN; use
-only on a trusted private network and prefer `SERVER_HOST=127.0.0.1` when phone
-access is not needed.
 
 ## Tests
 

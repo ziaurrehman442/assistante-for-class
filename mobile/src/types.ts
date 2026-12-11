@@ -5,7 +5,8 @@ export type StudyMaterials = {
     main_topics: string[];
     definitions: string[];
     teacher_explanations: string[];
-    qa: { question: string; answer: string }[];
+    examples?: { topic: string; text: string; source: "lecture" | "added"; short_note: string }[];
+    qa: { topic?: string; question: string; answer: string }[];
   };
   easy_notes: string[];
   revision_quiz: {
@@ -40,9 +41,17 @@ export type ClassRecording = {
   title: string;
   uri: string;
   createdAt: string;
+  audioMime?: string;
+  importedNotes?: {name: string; uri: string; mime: string; text?: string};
   durationSeconds: number;
   status: RecordingStatus;
   subjectId?: string;
+  nextAudioSecond?: number;
+  runningFile?: { uri: string; name: string; expires: number; entryId?: string };
+  noteSections?: StudyMaterials[];
+  transcriptionDone?: boolean;
+  retryAfter?: number;
+  syncFailures?: number;
   processingJobId?: string;
   syncProgress?: number;
   syncMessage?: string;

@@ -84,7 +84,7 @@ class NoteGeneratorTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs["json"]["model"], "qwen2.5:3b")
         prompt = post.call_args.kwargs["json"]["prompt"]
         self.assertIn("code-switch", prompt)
-        self.assertIn("Urdu and English", prompt)
+        self.assertIn("Urdu or Hindi terms in Latin letters", prompt)
         self.assertIn("Do not translate the transcript", prompt)
 
     @available_ollama()

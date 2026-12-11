@@ -31,26 +31,50 @@ export async function moveRecordingToLocalStorage(
   await FileSystem.moveAsync({ from: sourceUri, to: destinationUri });
 }
 
-export async function loadRecordings(): Promise<ClassRecording[]> {
+async function readRecordings(): Promise<ClassRecording[]> {
   const stored = await AsyncStorage.getItem(RECORDINGS_KEY);
   if (!stored) {
     return [];
   }
 
-  const recordings = JSON.parse(stored) as ClassRecording[];
-  let changed = false;
-  const restored = recordings.map((recording) => {
-    if (recording.status !== "SYNCING") {
-      return recording;
-    }
-    changed = true;
-    return { ...recording, status: "PENDING_SYNC" as const };
-  });
-
-  if (changed) {
-    await saveRecordings(restored);
+  // Earlier versions stored the array inline. Large lectures live in a file
+  // so the Android AsyncStorage row limit does not cap transcript length.
+  const value = JSON.parse(stored);
+  if (typeof value === "string") {
+    return JSON.parse(await FileSystem.readAsStringAsync(value));
   }
-  return restored;
+  return value as ClassRecording[];
+}
+
+let writes: Promise<unknown> = Promise.resolve();
+export function loadRecordings(): Promise<ClassRecording[]> {
+  const read = writes.then(readRecordings);
+  writes = read.catch(() => {});
+  return read;
+}
+const listeners = new Set<() => void>();
+export function onRecordingsChanged(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function changeRecordings(change: (rows: ClassRecording[]) => ClassRecording[]) {
+  const write = writes.then(async () => {
+    const previous = await AsyncStorage.getItem(RECORDINGS_KEY);
+    const rows = change(await readRecordings());
+    await prepareRecordingDirectory();
+    const path = RECORDINGS_DIRECTORY + "index-" + Date.now() + "-" + Math.random().toString(36).slice(2) + ".json";
+    await FileSystem.writeAsStringAsync(path, JSON.stringify(rows));
+    await AsyncStorage.setItem(RECORDINGS_KEY, JSON.stringify(path));
+    const old = previous && JSON.parse(previous);
+    if (typeof old === "string" && old.startsWith(RECORDINGS_DIRECTORY + "index-")) {
+      await FileSystem.deleteAsync(old, { idempotent: true }).catch(() => {});
+    }
+    for (const listener of listeners) listener();
+    return rows;
+  });
+  writes = write.catch(() => {});
+  return write;
 }
 
 export async function loadSubjectFolders(): Promise<SubjectFolder[]> {
@@ -70,17 +94,8 @@ export async function loadSubjectFolders(): Promise<SubjectFolder[]> {
   const updatedSubjects = subjects.some((subject) => subject.id === defaultSubject.id)
     ? subjects
     : [defaultSubject, ...subjects];
-  await AsyncStorage.multiSet([
-    [SUBJECTS_KEY, JSON.stringify(updatedSubjects)],
-    [
-      RECORDINGS_KEY,
-      JSON.stringify(
-        recordings.map((recording) =>
-          recording.subjectId ? recording : { ...recording, subjectId: defaultSubject.id },
-        ),
-      ),
-    ],
-  ]);
+  await AsyncStorage.setItem(SUBJECTS_KEY, JSON.stringify(updatedSubjects));
+  await changeRecordings(rows => rows.map(row => row.subjectId ? row : { ...row, subjectId: defaultSubject.id }));
   return updatedSubjects;
 }
 
@@ -104,8 +119,44 @@ export async function createSubjectFolder(name: string): Promise<SubjectFolder> 
   return subject;
 }
 
-export async function saveRecordings(
-  recordings: ClassRecording[],
-): Promise<void> {
-  await AsyncStorage.setItem(RECORDINGS_KEY, JSON.stringify(recordings));
+async function deleteRecordingFiles(recordings: ClassRecording[]) {
+  const paths = new Set(recordings.flatMap(recording => [recording.uri,recording.importedNotes?.uri])
+    .filter((uri): uri is string => !!uri && uri.startsWith(RECORDINGS_DIRECTORY)));
+  const failures: unknown[] = [];
+  for (const path of paths) {
+    try {
+      await FileSystem.deleteAsync(path,{idempotent:true});
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length) {
+    const details = failures.map(error => error instanceof Error ? error.message : String(error)).join("; ");
+    throw new Error(`Some lecture files could not be removed from device storage: ${details}`);
+  }
+}
+
+export async function deleteRecording(id: string) {
+  const recording = (await loadRecordings()).find(row => row.id === id);
+  if (!recording) throw new Error("This lecture no longer exists.");
+  await changeRecordings(rows => rows.filter(row => row.id !== id));
+  await deleteRecordingFiles([recording]);
+}
+
+export async function deleteSubjectFolder(id: string) {
+  const subjects = await loadSubjectFolders();
+  if (!subjects.some(subject => subject.id === id)) {
+    throw new Error("This subject folder no longer exists.");
+  }
+  const recordings = await loadRecordings();
+  const removed = recordings.filter(recording => recording.subjectId === id);
+  await changeRecordings(rows => rows.filter(recording => recording.subjectId !== id));
+  await AsyncStorage.setItem(SUBJECTS_KEY, JSON.stringify(subjects.filter(subject => subject.id !== id)));
+  await deleteRecordingFiles(removed);
+}
+
+export async function mergeSubjectFolders(imported: SubjectFolder[]) {
+  const current = await loadSubjectFolders();
+  const ids = new Set(current.map(s=>s.id));
+  await AsyncStorage.setItem(SUBJECTS_KEY, JSON.stringify([...current,...imported.filter(s=>!ids.has(s.id))]));
 }

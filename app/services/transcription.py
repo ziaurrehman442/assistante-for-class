@@ -20,9 +20,10 @@ _model_lock = Lock()
 _diarization_pipeline = None
 _diarization_lock = Lock()
 MULTILINGUAL_TRANSCRIPTION_PROMPT = (
-    "This recording may switch between Urdu and English, including within a "
+    "This recording may switch between English, Urdu and Hindi, including within a "
     "sentence. Transcribe the words as spoken without translating them. Write "
-    "Urdu words in Urdu script and English words in Latin script. Preserve "
+    "only in Latin letters. Use conversational Roman Urdu or Roman Hindi "
+    "for spoken Urdu or Hindi, for example 'ma a raha hu'. Preserve "
     "English technical terms and names."
 )
 

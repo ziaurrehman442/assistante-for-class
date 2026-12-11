@@ -1,7 +1,7 @@
 """Optional transcript cleanup through a text model.
 
-Speech-to-text output for Urdu/English code-switching is often littered with
-mixed script: Urdu words leaking into Latin characters, English words dropped
+Speech-to-text output for English, Urdu and Hindi can contain
+mixed scripts, English words dropped
 or mangled, and stray punctuation. A text model repairs that far better than
 the transcriber can.
 
@@ -27,11 +27,11 @@ _REFINE_TIMEOUT_SECONDS = 120
 _TURN_PATTERN = re.compile(r"^\[(\d{2}:\d{2})\]\s*(.*?):\s*(.*)$")
 
 _PROMPT = (
-    "You are correcting the output of an Urdu/English speech-to-text system. "
+    "You are correcting a transcript of speech in English, Urdu or Hindi. "
     "Fix only the writing, never the content.\n"
     "Rules:\n"
-    "1. Write Urdu words in Urdu script and English words in Latin script.\n"
-    "2. Fix words that were written in the wrong script.\n"
+    "1. Write only in Latin letters. Keep English words in English.\n"
+    "2. Render Urdu and Hindi in conversational Roman spelling, like 'ma a raha hu'.\n"
     "3. Remove stutters, repeated filler and obvious speech-recognition noise.\n"
     "4. Do NOT translate, summarise, explain or add anything that was not said.\n"
     "5. Do NOT merge, split, reorder or drop any line.\n"

@@ -9,6 +9,8 @@ import React, { useState } from "react";
 import { Alert, Pressable, StyleSheet, Text, View } from "react-native";
 
 import { createRecordingPath, moveRecordingToLocalStorage } from "../services/recordingStore";
+import { pauseNoteVoice } from "../services/noteNarration";
+import { prepareLectureRecorder } from "../services/prepareLectureRecorder";
 import { ClassRecording } from "../types";
 
 type Props = {
@@ -35,9 +37,13 @@ export function RecordingControls({
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
+  const [canRecordInBackground, setCanRecordInBackground] = useState(false);
   const seconds = Math.floor(recorderState.durationMillis / 1000);
 
   async function startRecording() {
+    if (isStarting || isRecording) return;
+    setIsStarting(true);
     try {
       const permission = await requestRecordingPermissionsAsync();
       if (!permission.granted) {
@@ -47,11 +53,8 @@ export function RecordingControls({
         );
         return;
       }
-      await setAudioModeAsync({
-        allowsRecording: true,
-        playsInSilentMode: true,
-      });
-      await recorder.prepareToRecordAsync();
+      await pauseNoteVoice();
+      setCanRecordInBackground(await prepareLectureRecorder(recorder));
       recorder.record();
       setIsPaused(false);
       setIsRecording(true);
@@ -60,6 +63,8 @@ export function RecordingControls({
       const message =
         error instanceof Error ? error.message : "Could not start recording.";
       Alert.alert("Recording could not start", message);
+    } finally {
+      setIsStarting(false);
     }
   }
 
@@ -107,6 +112,7 @@ export function RecordingControls({
       onRecordingStateChange(false);
       await setAudioModeAsync({
         allowsRecording: false,
+        allowsBackgroundRecording: false,
         playsInSilentMode: true,
       });
       await onSaved(saved);
@@ -149,14 +155,16 @@ export function RecordingControls({
       </View>
       <Text style={styles.prompt}>
         {isRecording
-          ? "Capture the important ideas. Your audio stays on this device."
+          ? canRecordInBackground
+            ? "Recording this lecture. Finish to save it and begin AI processing."
+            : "Keep this app open and the screen unlocked while recording."
           : "Record a lecture now. It will be saved on your device first."}
       </Text>
       <View style={styles.actions}>
         {!isRecording ? (
-          <Pressable style={styles.recordButton} onPress={startRecording}>
+          <Pressable style={styles.recordButton} onPress={startRecording} disabled={isStarting}>
             <View style={styles.recordIcon} />
-            <Text style={styles.recordText}>Start recording</Text>
+            <Text style={styles.recordText}>{isStarting ? "Starting..." : "Start recording"}</Text>
           </Pressable>
         ) : (
           <>

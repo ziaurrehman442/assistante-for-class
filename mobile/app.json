@@ -10,19 +10,42 @@
       "infoPlist": {
         "NSAppTransportSecurity": {
           "NSAllowsLocalNetworking": true
-        }
+        },
+        "NSLocalNetworkUsageDescription": "Connect to the lecture model you configure on your local network."
       }
     },
     "android": {
-      "usesCleartextTraffic": true
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
+      ],
+      "package": "com.ziaurrehman_tech.classnoteslocal"
     },
     "plugins": [
       [
         "expo-audio",
         {
+          "enableBackgroundRecording": true,
           "microphonePermission": "Allow Class Notes to record your lectures."
         }
-      ]
-    ]
+      ],
+      "expo-secure-store",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ],
+      "expo-asset"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "33a1ac9e-62bf-430a-95a2-30ade0139da1"
+      }
+    }
   }
 }

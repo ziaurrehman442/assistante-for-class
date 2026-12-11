@@ -25,6 +25,7 @@ export function isStudyMaterials(value: unknown): value is StudyMaterials {
     notes.qa.every(
       (item) =>
         isObject(item) &&
+        (item.topic === undefined || typeof item.topic === "string") &&
         typeof item.question === "string" &&
         typeof item.answer === "string",
     );
@@ -41,6 +42,9 @@ export function isStudyMaterials(value: unknown): value is StudyMaterials {
     isStringArray(notes.main_topics) &&
     isStringArray(notes.definitions) &&
     isStringArray(notes.teacher_explanations) &&
+    (notes.examples === undefined || (Array.isArray(notes.examples) && notes.examples.every(e =>
+      isObject(e) && typeof e.topic === "string" && typeof e.text === "string" && typeof e.short_note === "string" &&
+      (e.source === "lecture" || e.source === "added")))) &&
     validQa &&
     isStringArray(value.easy_notes) &&
     validMcqs &&
